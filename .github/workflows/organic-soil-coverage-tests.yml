@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   coverage:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -18,3 +18,9 @@ jobs:
           python3 -m py_compile src/scripts/core_model/0_drainage_emissions_model.py src/scripts/utilities/universal_utilities.py
       - name: Test completeness and provenance with in-memory storage
         run: python3 -m unittest -v src.scripts.preprocessing.roads_canals.global_datasets.test_coverage
+      - name: Install numerical and raster test dependencies
+        run: |
+          python3.12 -m venv .venv
+          .venv/bin/python -m pip install --only-binary=:all: numpy==2.2.6 scipy==1.15.3 numba==0.61.2 rasterio==1.4.3 geopandas==1.1.1 shapely==2.1.1 pyogrio==0.11.1 pandas==2.2.3
+      - name: Test synthetic vectors, transitions and emissions with the model kernel
+        run: .venv/bin/python -m unittest -v src.scripts.preprocessing.roads_canals.global_datasets.test_diagnose_infrastructure

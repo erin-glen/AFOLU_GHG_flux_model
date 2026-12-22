@@ -23,7 +23,6 @@ from scipy.ndimage import distance_transform_edt
 from shapely.geometry import box
 
 
-
 INFRA = ("grip", "osm_roads", "osm_canals")
 BYTE = ("peat", "land_cover", "planted_forest_type", "extraction",
         "mangrove_extent", "tidal_marsh")
