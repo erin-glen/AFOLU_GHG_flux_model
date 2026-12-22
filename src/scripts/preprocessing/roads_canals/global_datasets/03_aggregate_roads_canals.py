@@ -4,7 +4,7 @@ import re
 
 import dask
 
-from src.scripts.preprocessing.roads_canals.global_datasets import roads_io
+from src.scripts.preprocessing.roads_canals.global_datasets import coverage, roads_io
 from src.scripts.utilities import universal_utilities as uu
 from src.scripts.utilities import log_utilities as lu
 from src.scripts.utilities.constants_and_names import (
@@ -47,13 +47,14 @@ def robust_merge_small_tiles(s3_name_dict, is_final, no_upload, no_log, logger):
     """Wrapper for :func:`merge_small_tiles_gdal` with error handling."""
     folder, output_names = next(iter(s3_name_dict.items()))
     out_file = output_names[0]
-    try:
-        uu.merge_small_tiles_gdal(s3_name_dict, is_final, no_upload, no_log)
-        logger.info(f"Successfully merged: {out_file}")
-        return f"Success: {out_file}"
-    except Exception as e:
-        logger.error(f"Error merging {out_file}: {e}")
-        return f"Failed: {out_file} - {e}"
+    result = uu.merge_small_tiles_gdal(
+        s3_name_dict, is_final, no_upload, no_log, strict_counts=True
+    )
+    if (not isinstance(result, tuple) or len(result) != 2 or not result[1]
+            or not result[0].startswith("Success merging ")):
+        raise RuntimeError(f"Failed to merge {out_file}: {result}")
+    logger.info("Merged %s", out_file)
+    return folder, out_file
 
 
 def main(
@@ -70,6 +71,16 @@ def main(
 
     is_final = False
 
+    plans = {}
+    if pixel_resolution != "4000_pixels" and not no_upload:
+        raise ValueError("Only one-degree input rasters can be certified for upload")
+    if pixel_resolution == "4000_pixels":
+        for feature in feature_types:
+            for product in products:
+                folder, = get_input_datasets([feature], (product,), pixel_resolution, date)
+                expected = coverage.merge_plan(feature, product, date, no_upload)
+                plans[folder] = (feature, product, expected)
+
     cluster, client, run_local = uu.connect_to_cluster(
         cluster_name, run_local=run_local
     )
@@ -83,7 +94,13 @@ def main(
 
     input_datasets = get_input_datasets(feature_types, products, pixel_resolution, date)
 
-    list_of_s3_name_dicts_total = uu.create_list_for_aggregation(input_datasets, logger)
+    if plans:
+        list_of_s3_name_dicts_total = [
+            {folder: [name]} for folder, (_, _, names) in plans.items()
+            for name in sorted(names)
+        ]
+    else:
+        list_of_s3_name_dicts_total = uu.create_list_for_aggregation(input_datasets, logger)
 
     delayed_results = [
         dask.delayed(robust_merge_small_tiles)(
@@ -94,6 +111,13 @@ def main(
 
     results = dask.compute(*delayed_results)
     lu.print_and_log(results, is_final, logger)
+    for folder, (feature, product, expected) in plans.items():
+        actual = [name for path, name in results if path == folder]
+        coverage.exact(expected, actual, "Merge tasks")
+        if len(actual) != len(expected):
+            raise RuntimeError(f"Duplicate merge tasks for {folder}")
+        if not no_upload:
+            coverage.finish_merge(feature, product, date, expected)
 
     output_folders = [path.replace(pixel_resolution, "40000_pixels") for path in input_datasets]
 

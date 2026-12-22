@@ -565,7 +565,7 @@ def create_list_for_aggregation(s3_in_folders: list, logger=None) -> list:
     return list_of_s3_names_total
 
 
-def merge_small_tiles_gdal(s3_name_dict, is_final, no_upload, no_log):
+def merge_small_tiles_gdal(s3_name_dict, is_final, no_upload, no_log, *, strict_counts=False):
     logger = lu.setup_logging_worker()
     in_folder = list(s3_name_dict.keys())[0]
     out_file_name = list(s3_name_dict.values())[0][0]
@@ -641,6 +641,11 @@ def merge_small_tiles_gdal(s3_name_dict, is_final, no_upload, no_log):
             _count_valid_pixels(path, raster_nodata_value) for path in tile_paths
         ]
         input_total = sum(c for c in tile_valid_counts if c != -1)
+        if strict_counts and (merged_valid != input_total or min(tile_valid_counts) <= 0):
+            raise RuntimeError(
+                f"Invalid source or merged counts for {tile_id}: "
+                f"merged={merged_valid}, inputs={tile_valid_counts}"
+            )
         if merged_valid != input_total:
             logger.warning(
                 f"Valid pixel mismatch for {tile_id}: "
@@ -649,9 +654,10 @@ def merge_small_tiles_gdal(s3_name_dict, is_final, no_upload, no_log):
 
         if not no_upload:
             s3_client = boto3.client("s3")
-            out_key = f"{out_folder[15:]}/{out_file_name}"
+            out_bucket, out_prefix = split_s3_path(out_folder)
+            out_key = f"{out_prefix.rstrip('/')}/{out_file_name}"
             try:
-                s3_client.upload_file(merged_file, "gfw2-data", out_key)
+                s3_client.upload_file(merged_file, out_bucket, out_key)
                 lu.print_and_log(
                     f"Uploaded {out_file_name} to s3", is_final, logger
                 )

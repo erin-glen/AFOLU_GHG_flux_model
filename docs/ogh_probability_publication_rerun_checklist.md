@@ -338,6 +338,7 @@ python -m src.scripts.preprocessing.roads_canals.global_datasets.1_1_binary_road
   --resolution 30m \
   --product presence \
   --chunk_size 1.0 \
+  --date {ROADS_DISTANCE_DATE} \
   --batch_size 20
 ```
 
@@ -349,7 +350,7 @@ Repeat for `osm_canals` and `grip_roads`.
 python -m src.scripts.preprocessing.roads_canals.global_datasets.1_2_distance_from_presence_mosaic \
   --feature_type osm_roads \
   --client coiled \
-  --date {ROADS_PRESENCE_DATE} \
+  --date {ROADS_DISTANCE_DATE} \
   --halo_m 1000 \
   --maxdist 1000 \
   --batch_size 20
@@ -371,11 +372,24 @@ python -m src.scripts.preprocessing.roads_canals.global_datasets.03_aggregate_ro
    `src/scripts/utilities/constants_and_names.py` to point to the new aggregated
    `distance/40000_pixels/{ROADS_DISTANCE_DATE}` folders before model runs.
 
+Use a fresh destination date for each build. Keep the input vectors fixed
+throughout. The one-degree jobs write per-layer coverage receipts only after
+validating every expected worker result and raster. Aggregation checks these
+receipts. Model runs require matching receipts for all three merged distance
+layers. Historical outputs without receipts need a validated rebuild. A
+subset, a preview or an inventory copied by itself cannot establish coverage.
+
 Optional delta workflow if only the peat union mask changed:
 
 The core model should still use aggregated 10x10 degree distance rasters. To
 avoid rerunning every roads/canals chunk, assemble a complete 4000-pixel
 roads/canals folder from old unchanged chunks plus newly rerun changed chunks.
+
+Use an independently checked complete baseline for each layer. Override
+the source dates on both copy commands if needed. If any source vectors,
+rasterization settings or grids changed, use the full build. Preserve both
+unfiltered CSV files and the JSON summary together. Start a fresh date if
+a job fails after uploading partial results.
 
 1. Identify 1x1 degree chunks where the union mask changed:
 
@@ -397,6 +411,7 @@ cross chunk boundaries.
 ```bash
 python -m src.scripts.preprocessing.roads_canals.global_datasets.05_assemble_delta_roads_canals \
   --changed_manifest logs/roads_canals_delta/20251110_to_20260513/changed_peat_chunks_20251110_to_20260513.csv \
+  --comparison_summary logs/roads_canals_delta/20251110_to_20260513/changed_peat_chunks_20251110_to_20260513_summary.json \
   --target_date {ROADS_DELTA_DATE} \
   --products presence \
   --summary_output logs/roads_canals_delta/20251110_to_20260513/assemble_presence_{ROADS_DELTA_DATE}.json \
@@ -424,13 +439,14 @@ Repeat for `osm_canals` and `grip_roads`.
 ```bash
 python -m src.scripts.preprocessing.roads_canals.global_datasets.05_assemble_delta_roads_canals \
   --changed_manifest logs/roads_canals_delta/20251110_to_20260513/distance_affected_peat_chunks_20251110_to_20260513.csv \
+  --comparison_summary logs/roads_canals_delta/20251110_to_20260513/changed_peat_chunks_20251110_to_20260513_summary.json \
   --target_date {ROADS_DELTA_DATE} \
   --products distance \
   --summary_output logs/roads_canals_delta/20251110_to_20260513/assemble_distance_{ROADS_DELTA_DATE}.json \
   --apply
 ```
 
-5. Rerun distance only for changed chunks, after target-date presence is
+5. Rerun distance for all changed chunks and halo neighbors, after target-date presence is
    complete:
 
 ```bash

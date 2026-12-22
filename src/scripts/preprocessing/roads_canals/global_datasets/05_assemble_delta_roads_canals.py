@@ -10,7 +10,6 @@ The command is dry-run by default. Add ``--apply`` to perform S3 copies.
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import os
 import posixpath
@@ -19,7 +18,7 @@ from typing import Optional
 import boto3
 from botocore.exceptions import ClientError
 
-from src.scripts.preprocessing.roads_canals.global_datasets import roads_io
+from src.scripts.preprocessing.roads_canals.global_datasets import coverage, roads_io
 import src.scripts.preprocessing.preprocessing_constants as cn
 
 
@@ -30,25 +29,6 @@ DEFAULT_SOURCE_DATES = {
 }
 DEFAULT_FEATURE_TYPES = ("osm_roads", "osm_canals", "grip_roads")
 DEFAULT_PRODUCTS = ("presence", "distance")
-
-
-def _read_changed_keys(manifest_path: str) -> set[str]:
-    changed: set[str] = set()
-    with open(manifest_path, newline="") as src:
-        reader = csv.DictReader(src)
-        for row_num, row in enumerate(reader, start=2):
-            if row.get("chunk_key"):
-                changed.add(row["chunk_key"])
-                continue
-            tile_id = (row.get("tile_id") or "").strip()
-            if all(k in row and row[k] not in (None, "") for k in ("minx", "miny", "maxx", "maxy")):
-                bounds = [float(row[k]) for k in ("minx", "miny", "maxx", "maxy")]
-            elif row.get("chunk_bounds"):
-                bounds = [float(v.strip()) for v in row["chunk_bounds"].split(",")]
-            else:
-                raise ValueError(f"Cannot derive chunk key at {manifest_path}:{row_num}")
-            changed.add(roads_io.chunk_manifest_key(tile_id, bounds))
-    return changed
 
 
 def _parse_source_dates(values: Optional[list[str]]) -> dict[str, str]:
@@ -69,7 +49,7 @@ def _parse_source_dates(values: Optional[list[str]]) -> dict[str, str]:
 def _list_keys(s3, prefix: str) -> list[str]:
     keys: list[str] = []
     paginator = s3.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=cn.s3_bucket_name, Prefix=prefix):
+    for page in paginator.paginate(Bucket=cn.s3_bucket_name, Prefix=prefix.rstrip("/") + "/"):
         for obj in page.get("Contents", []):
             key = obj["Key"]
             if key.endswith(".tif") or key.endswith(".tiff"):
@@ -92,7 +72,7 @@ def _chunk_key_from_filename(filename: str) -> Optional[str]:
     parts = filename.split("__")
     if len(parts) < 3:
         return None
-    return f"{parts[0]}__{parts[1]}"
+    return coverage.cell(parts[0], parts[1].split("_"))
 
 
 def assemble(
@@ -105,8 +85,13 @@ def assemble(
     overwrite: bool,
     max_copies: Optional[int],
     summary_output: Optional[str],
+    comparison_summary: Optional[str] = None,
 ) -> dict[str, object]:
-    changed_keys = _read_changed_keys(changed_manifest)
+    if len(products) != 1 or products[0] not in DEFAULT_PRODUCTS:
+        raise ValueError("Run once for presence and once for distance with its halo manifest")
+    if apply and (not comparison_summary or max_copies is not None or overwrite):
+        raise ValueError("Supply --comparison_summary and use a fresh date without a copy cap")
+    changed_keys = set(coverage.manifest(changed_manifest))
     s3 = boto3.client("s3")
     summary: dict[str, object] = {
         "changed_manifest": changed_manifest,
@@ -127,6 +112,10 @@ def assemble(
         for product in products:
             source_prefix = roads_io.product_prefix(feature_type, product, 4000, source_date)
             target_prefix = roads_io.product_prefix(feature_type, product, 4000, target_date)
+            plan = None
+            if comparison_summary:
+                plan = coverage.delta_plan(changed_manifest, comparison_summary, product,
+                                           feature_type, source_date, target_date)
             source_keys = _list_keys(s3, source_prefix)
 
             item = {
@@ -172,6 +161,8 @@ def assemble(
                     item["copied"] += 1
                     total_copied += 1
 
+            if apply:
+                coverage.save_plan(plan, feature_type, product, target_date)
             summary["feature_product_summaries"].append(item)
 
     summary["planned_copies"] = total_planned
@@ -202,7 +193,8 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument("--feature_types", nargs="+", default=list(DEFAULT_FEATURE_TYPES))
-    parser.add_argument("--products", nargs="+", default=list(DEFAULT_PRODUCTS))
+    parser.add_argument("--products", nargs=1, choices=DEFAULT_PRODUCTS, required=True)
+    parser.add_argument("--comparison_summary", help="Stage 04 summary for both manifests")
     parser.add_argument("--summary_output", default=None)
     parser.add_argument("--max_copies", type=int, default=None, help="Optional cap for dry-run smoke tests")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing target objects")
@@ -222,6 +214,7 @@ def main() -> None:
         overwrite=bool(args.overwrite),
         max_copies=args.max_copies,
         summary_output=args.summary_output,
+        comparison_summary=args.comparison_summary,
     )
     print(json.dumps(summary, indent=2, sort_keys=True))
 

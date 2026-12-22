@@ -21,7 +21,7 @@ import numpy as np
 import rasterio
 from rasterio.windows import from_bounds
 
-from src.scripts.preprocessing.roads_canals.global_datasets import roads_io
+from src.scripts.preprocessing.roads_canals.global_datasets import coverage, roads_io
 from src.scripts.utilities import universal_utilities as uutil
 import src.scripts.preprocessing.preprocessing_constants as cn
 
@@ -390,6 +390,7 @@ def build_manifest(
         "distance_neighbor_chunks": distance_neighbor_chunks,
         "distance_affected_chunk_count": None,
     }
+    completed_tiles = set()
     changed_rows: list[dict[str, object]] = []
 
     with open(output, "w", newline="") as dst:
@@ -408,6 +409,9 @@ def build_manifest(
             worker_memory=worker_memory,
             batch_size=batch_size,
         ):
+            if tile_id in completed_tiles:
+                raise RuntimeError(f"Duplicate tile comparison: {tile_id}")
+            completed_tiles.add(tile_id)
             LOG.info("Tile %s produced %d changed chunk(s)", tile_id, len(rows))
             for row in rows:
                 writer.writerow(row)
@@ -424,6 +428,12 @@ def build_manifest(
                 cls = str(row["change_class"])
                 summary["change_class_counts"][cls] = summary["change_class_counts"].get(cls, 0) + 1
 
+    coverage.exact(all_tile_ids, completed_tiles, "Mask comparisons")
+    summary["complete_comparison"] = bool(
+        old_tiles and new_tiles and min_changed_pixels == 1
+        and completed_tiles == valid_tile_ids and distance_output
+    )
+    summary["presence_sha256"] = coverage.digest(output)
     if distance_output:
         distance_rows = _expand_for_distance(
             changed_rows,
@@ -436,6 +446,7 @@ def build_manifest(
             writer = csv.DictWriter(dst, fieldnames=FIELDNAMES)
             writer.writeheader()
             writer.writerows(distance_rows)
+        summary["distance_sha256"] = coverage.digest(distance_output)
         summary["distance_output"] = distance_output
         summary["distance_affected_chunk_count"] = len(distance_rows)
 

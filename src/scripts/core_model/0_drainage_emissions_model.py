@@ -1825,6 +1825,8 @@ def run_drainage_model(
         sparse_templates,
         required_tile_ids,
     )
+    from src.scripts.preprocessing.roads_canals.global_datasets import coverage
+    coverage.validate_model_inputs(period_input_templates, sparse_footprints, required_tile_ids)
     required_input_tile_ids_by_interval = {}
     for iv_start, iv_end in intervals:
         input_templates = period_input_templates[(iv_start, iv_end)]

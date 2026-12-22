@@ -69,8 +69,9 @@ try:
 except Exception:
     _HAVE_SCIPY = False
 
+from botocore.exceptions import ClientError
 from src.scripts.preprocessing.hansenize.hansenize_coiled import warp_to_hansen_coiled
-from src.scripts.preprocessing.roads_canals.global_datasets import roads_io
+from src.scripts.preprocessing.roads_canals.global_datasets import coverage, roads_io
 from src.scripts.utilities import universal_utilities as uutil
 import src.scripts.preprocessing.preprocessing_constants as cn
 
@@ -94,8 +95,11 @@ def _s3_exists(client, bucket: str, key: str) -> bool:
     try:
         client.head_object(Bucket=bucket, Key=key)
         return True
-    except Exception:
-        return False
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
+            return False
+        raise
+
 
 def _meters_per_pixel(transform: Affine, lat_center_deg: float) -> Tuple[float, float]:
     """
@@ -288,8 +292,8 @@ def _process_chunk_distance(
         LOG.error("[tile %s | %s] %s", tile_id, chunk_str, msg, exc_info=True)
         return dict(tile=tile_id, bounds=chunk_bounds, status="error", s3=[], msgs=msg)
 
-    if presence is None:
-        msg = "presence mosaic empty (no presence rasters found in ROI+halo)"
+    if presence is None or not np.any(presence):
+        msg = "no linework in halo"
         LOG.info("[tile %s | %s] %s", tile_id, chunk_str, msg)
         return dict(tile=tile_id, bounds=chunk_bounds, status="skip", s3=[], msgs=msg)
 
@@ -338,16 +342,8 @@ def _process_chunk_distance(
             da_mask_interior.close()
         return dict(tile=tile_id, bounds=chunk_bounds, status="skip", s3=[], msgs=msg)
 
-    # Align dimensions just in case (should already match)
     if peat_bool.shape != dist_crop.shape:
-        # Re-open as xarray with coords to reindex; but shapes should match when all aligned.
-        LOG.warning("[tile %s | %s] mask shape %s != dist shape %s; attempting safe clip",
-                    tile_id, chunk_str, peat_bool.shape, dist_crop.shape)
-        h = min(peat_bool.shape[0], dist_crop.shape[0])
-        w = min(peat_bool.shape[1], dist_crop.shape[1])
-        peat_bool = peat_bool[:h, :w]
-        dist_crop = dist_crop[:h, :w]
-        presence_crop = presence_crop[:h, :w]
+        raise ValueError(f"Mask and distance shapes differ: {peat_bool.shape}, {dist_crop.shape}")
 
     # Ensure cells overlapping the road/canal (presence==1) are stored as distance 1
     # rather than 0. The downstream consumer expects strictly positive distances
@@ -570,6 +566,14 @@ def main(
     else:
         date_str = str(date)
 
+    certify = bool(chunk_manifest) or (not tile_id and float(chunk_size) == 1)
+    if certify:
+        if halo_m != 1000 or maxdist != 1000:
+            raise ValueError("Certified global distances require a 1000 m cap and halo")
+        plan = coverage.begin(feature_type, "distance", date_str, chunk_manifest)
+    elif float(chunk_size) == 1:
+        coverage.verify(*coverage.context(feature_type, "presence", date_str))
+
     # Connect to Dask/Coiled
     run_local = (client == "local")
     cluster, dclient, run_local = uutil.connect_to_cluster(
@@ -624,18 +628,21 @@ def main(
             )
 
         if not tasks:
-            LOG.warning("No tasks generated; nothing to compute.")
-            return
+            raise RuntimeError("No distance tasks generated")
 
         LOG.info("Submitting %d task(s) in batches of %d", len(tasks), int(batch_size))
+        records = []
         completed = 0
         for i in range(0, len(tasks), int(batch_size)):
             batch = tasks[i:i+int(batch_size)]
             LOG.info("Submitting batch of %d tasks (completed=%d)", len(batch), completed)
             results = dask.compute(*batch)
             _log_batch_results(results)
+            records.extend(results)
             completed += len(batch)
 
+        if certify:
+            coverage.finish(plan, records, feature_type, "distance", date_str)
         LOG.info("Completed processing")
     finally:
         if not run_local:

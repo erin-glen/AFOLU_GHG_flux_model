@@ -60,14 +60,14 @@ except Exception:
     _HAVE_SCIPY = False
 
 from src.scripts.preprocessing.hansenize.hansenize_coiled import warp_to_hansen_coiled
-from src.scripts.preprocessing.roads_canals.global_datasets import roads_io
+from src.scripts.preprocessing.roads_canals.global_datasets import coverage, roads_io
 from src.scripts.utilities import universal_utilities as uutil
 import src.scripts.preprocessing.preprocessing_constants as cn
 
 LOG = logging.getLogger("roads_canals_30m")
 
 VECTORS_EPSG = "EPSG:3395"  # single known projection
-DISTANCE_PRODUCT = "distance"
+DISTANCE_PRODUCT = "distance_preview"
 
 # ---------------------------------------------------------------------
 # Helpers
@@ -97,7 +97,7 @@ def _dask_gdf_is_empty(dgdf, data_path=None):
     except FeatureError as exc:
         if data_path:
             LOG.error("FeatureError while reading %s: %s", data_path, exc)
-        return True
+        raise
     return total == 0
 
 
@@ -127,8 +127,7 @@ def _read_lines_3395_to_mask_crs(tile_id, feature_type, dst_crs):
             lines = gpd.read_file(vsis3_path)
     except Exception as e:
         LOG.error("Failed to read vectors: %s", e)
-        # empty in dst_crs to keep pipeline predictable
-        return gpd.GeoDataFrame({"geometry": []}, crs=dst_crs), vsis3_path
+        raise
 
     # Ensure CRS is set to EPSG:3395 (override only if missing)
     if lines.crs is None:
@@ -188,7 +187,7 @@ def _process_chunk(bounds_wgs84, tile_id, feature_type, products, maxdist, date_
     try:
         da_chunk, mask_bool = _open_clip_mask(tile_id, bounds_wgs84)
     except Exception as e:
-        return dict(tile=tile_id, bounds=bounds_wgs84, status="skip", s3=[], msgs=f"mask_open_error: {e}")
+        raise RuntimeError(f"Mask read failed for {tile_id} {chunk_str}") from e
 
     if mask_bool is None:
         return dict(tile=tile_id, bounds=bounds_wgs84, status="skip", s3=[], msgs="No mask in expanded chunk")
@@ -215,7 +214,7 @@ def _process_chunk(bounds_wgs84, tile_id, feature_type, products, maxdist, date_
             else lines_clip
         )
     except FeatureError as exc:
-        return dict(tile=tile_id, bounds=bounds_wgs84, status="skip", s3=[], msgs=f"FeatureError: {exc}")
+        raise RuntimeError(f"Feature read failed for {tile_id} {chunk_str}") from exc
 
     chunk_px = uutil.calc_chunk_length_pixels(bounds_wgs84)
     presence_local_dir = roads_io.local_product_dir(feature_type, "presence")
@@ -254,7 +253,7 @@ def _process_chunk(bounds_wgs84, tile_id, feature_type, products, maxdist, date_
                 roads_io.upload_file(hansen_local, s3_key)
             except Exception as exc:
                 LOG.error("[tile %s | %s] presence upload failed: %s", tile_id, chunk_str, exc)
-                msgs.append(f"presence_upload_failed:{exc}")
+                raise
             else:
                 s3_uploaded.append(s3_uri)
             finally:
@@ -297,7 +296,7 @@ def _process_chunk(bounds_wgs84, tile_id, feature_type, products, maxdist, date_
                 roads_io.upload_file(hansen_local, s3_key)
             except Exception as exc:
                 LOG.error("[tile %s | %s] distance upload failed: %s", tile_id, chunk_str, exc)
-                msgs.append(f"distance_upload_failed:{exc}")
+                raise
             else:
                 s3_uploaded.append(s3_uri)
             finally:
@@ -324,6 +323,7 @@ def _process_chunk(bounds_wgs84, tile_id, feature_type, products, maxdist, date_
 
 def _submit_in_batches(tasks, batch_size):
     completed = 0
+    records = []
     for i in range(0, len(tasks), batch_size):
         batch = tasks[i:i+batch_size]
         LOG.info("Submitting batch of %d tasks (completed=%d)", len(batch), completed)
@@ -332,7 +332,9 @@ def _submit_in_batches(tasks, batch_size):
             LOG.info("[result] tile=%s bounds=%s status=%s s3=%s msgs=%s",
                      r.get("tile"), r.get("bounds"), r.get("status"),
                      r.get("s3"), r.get("msgs"))
+        records.extend(results)
         completed += len(batch)
+    return records
 
 # ---------------------------------------------------------------------
 # Orchestrators
@@ -413,6 +415,14 @@ def main(
     date_str = cn.today_date if date is None else str(date)
     LOG.info("Output date folder set to %s", date_str)
 
+    if chunk_manifest and products != ("presence",):
+        raise ValueError("Delta runs produce only presence here. Use stage 1_2 for distance.")
+    certify = bool(chunk_manifest) or (
+        not tile_id and float(chunk_size) == 1 and products == ("presence",)
+    )
+    if certify:
+        plan = coverage.begin(feature_type, "presence", date_str, chunk_manifest)
+
     # Connect Dask/Coiled (or run local)
     run_local = (client == "local")
     cluster, dclient, run_local = uutil.connect_to_cluster(
@@ -446,17 +456,18 @@ def main(
                                        date_str=date_str)
 
         if not tasks:
-            LOG.warning("No tasks generated; nothing to compute.")
-            return
+            raise RuntimeError("No presence tasks generated")
 
         LOG.info("Submitting %d task(s) to Dask in batches of %d", len(tasks), int(batch_size))
-        _submit_in_batches(tasks, int(batch_size))
+        records = _submit_in_batches(tasks, int(batch_size))
+        if certify:
+            coverage.finish(plan, records, feature_type, "presence", date_str)
 
     finally:
         if not run_local:
             dclient.close()
             cluster.close()
-        LOG.info("Completed processing")
+        LOG.info("Closed presence job")
 
 
 if __name__ == "__main__":
