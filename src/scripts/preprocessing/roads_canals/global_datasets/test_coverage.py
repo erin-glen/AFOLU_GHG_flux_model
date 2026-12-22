@@ -115,14 +115,18 @@ class CoverageTest(unittest.TestCase):
             def plan():
                 return c.delta_plan(csv, summary, "presence", "osm_roads", "old", "next")
             with patch.object(c, "mask_path", return_value="mask/"), \
+                    patch.object(c, "vector_digest", return_value="v1"), \
                     patch.object(c, "manifest", return_value=["a"]), \
                     patch.object(c, "cells", return_value={"a": "a.tif"}), \
                     patch.object(c, "context", side_effect=lambda f, p, d: (*args, d)):
                 with self.assertRaises(RuntimeError):
                     plan()
                 c.write(*args, "old", "_complete.json", objects=c.objects(*args, "old"),
-                        mask="oldmask/", mask_digest="previous")
+                        mask="oldmask/", mask_digest="previous", vectors="v1")
                 self.assertEqual(plan()["required"], ["a"])
+                with patch.object(c, "vector_digest", return_value="v2"):
+                    with self.assertRaisesRegex(RuntimeError, "Source vectors changed"):
+                        plan()
                 csv.write_text("removed_peat_px\n1\n")
                 with self.assertRaises(ValueError):
                     plan()
@@ -154,6 +158,44 @@ class CoverageTest(unittest.TestCase):
             store.keys["mask/current.tif"] = b"updated"
             with self.assertRaises(RuntimeError):
                 c.validate_model_inputs(*args)
+
+    def test_full_run_through_merge(self):
+        store = FakeStore()
+        store.keys["mask/current.tif"] = b"mask"
+        def location(feature, product, date, pixels=4000):
+            return store, "bucket", f"{product}/{pixels}/{date}"
+        def key(tile, bounds):
+            return tile + "__" + "_".join(str(int(float(x))) for x in bounds)
+        tile = "10N_000E"
+        first, second = [0, 1, 1, 2], [1, 1, 2, 2]
+        expected = [key(tile, first), key(tile, second)]
+        with patch.object(c, "mask_path", return_value="mask/"), \
+                patch.object(c, "vector_digest", return_value="v1"), \
+                patch.object(c, "cell", side_effect=key), \
+                patch.object(c, "full_keys", return_value=expected), \
+                patch.object(c, "context", side_effect=location):
+            for product, reason in [("presence", "presence_all_zero"),
+                                    ("distance", "no linework in halo")]:
+                args = ("osm_roads", product, "new")
+                plan = c.begin(*args)
+                name = f"{expected[0]}__osm_roads_{product}.tif"
+                path = location(*args)[2] + "/" + name
+                store.keys[path] = b"positive"
+                written = dict(tile=tile, bounds=first, status="ok", msgs="ok",
+                               s3=["s3://bucket/" + path])
+                empty = dict(tile=tile, bounds=second, status="skip", msgs=reason, s3=[])
+                with self.assertRaises(RuntimeError):
+                    c.finish(plan, [written], *args)
+                with self.assertRaises(RuntimeError):
+                    c.finish(plan, [written, written], *args)
+                c.finish(plan, [written, empty], *args)
+                names = c.merge_plan(*args, no_upload=False)
+                target = location(*args, 40000)
+                with self.assertRaises(RuntimeError):
+                    c.finish_merge(*args, names)
+                store.keys[target[2] + "/" + next(iter(names))] = b"merged"
+                c.finish_merge(*args, names)
+                self.assertEqual(c.verify(*target)["vectors"], "v1")
 
     def test_denied_listing_not_empty(self):
         store = FakeStore()

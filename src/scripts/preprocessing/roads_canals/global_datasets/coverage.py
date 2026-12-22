@@ -73,7 +73,7 @@ def reconcile(expected, outcomes, copied, required, actual):
     exact(set(copied) | written, actual, "Raster inventory")
 
 
-def objects(client, bucket, prefix):
+def objects(client, bucket, prefix, extensions=(".tif", ".tiff")):
     """Include identity as well as name so replacement invalidates a receipt."""
     pages = client.get_paginator("list_objects_v2")
     files = {}
@@ -81,10 +81,10 @@ def objects(client, bucket, prefix):
     for page in pages.paginate(Bucket=bucket, Prefix=directory):
         for obj in page.get("Contents", []):
             name = obj["Key"][len(directory):]
-            if not name.lower().endswith((".tif", ".tiff")):
+            if not name.lower().endswith(extensions):
                 continue
             if "/" in name or not obj["Size"] or name in files:
-                raise RuntimeError(f"Invalid raster object {obj['Key']}")
+                raise RuntimeError(f"Invalid input object {obj['Key']}")
             files[name] = [obj["Size"], obj["ETag"]]
     return files
 
@@ -133,6 +133,17 @@ def mask_digest(client, bucket, prefix):
     return hashlib.sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
 
 
+def vector_digest(client, bucket, feature):
+    from src.scripts.preprocessing import preprocessing_constants as cn
+    group, layer = feature.split("_", 1)
+    prefix = cn.datasets[group][layer]["s3_projected"]
+    files = objects(client, bucket, prefix, (".shp", ".shx", ".dbf", ".prj", ".cpg"))
+    if not any(name.lower().endswith(".shp") for name in files):
+        raise RuntimeError(f"No projected source vectors in {prefix}")
+    payload = json.dumps([prefix, files], sort_keys=True).encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
 def mask_path():
     from src.scripts.preprocessing import preprocessing_constants as cn
     return cn.datasets["peat"]["union_mask"]["30m"].strip("/") + "/"
@@ -164,6 +175,9 @@ def delta_plan(path, summary_path, product, feature, source_date, target_date):
             or baseline["mask_digest"] != report["old_mask_digest"]
             or report["new_mask_digest"] != mask_digest(client, bucket, mask_path())):
         raise RuntimeError("Wrong baseline mask or retired union tiles. Use a full rebuild.")
+    vectors = vector_digest(client, bucket, feature)
+    if baseline["vectors"] != vectors:
+        raise RuntimeError(f"Source vectors changed for {feature}. Use a full rebuild.")
     inventory = baseline["objects"]
     if not inventory or objects(client, bucket, prefix):
         raise RuntimeError(f"Need a populated source and a clean destination: {source}, {prefix}")
@@ -176,12 +190,12 @@ def delta_plan(path, summary_path, product, feature, source_date, target_date):
                         if key in previous and int(row["removed_peat_px"]) == 0]
     else:
         presence = verify(*context(feature, "presence", target_date))
-        if (presence["comparison"] != report["presence_sha256"]
+        if (presence["vectors"] != vectors or presence["comparison"] != report["presence_sha256"]
                 or presence["source_date"] != source_date
                 or presence["mask"] != mask_path()):
             raise RuntimeError("Presence and distance plans do not match")
         required = sorted(cells(presence["objects"], feature, "presence"))
-    return dict(expected=keys, source_date=source_date, copied=copied,
+    return dict(expected=keys, source_date=source_date, copied=copied, vectors=vectors,
                 comparison=report["presence_sha256"], manifest=digest(path),
                 required=required, mask=mask_path(), mask_digest=report["new_mask_digest"],
                 copy_names={previous[k]: inventory[previous[k]][0] for k in copied})
@@ -228,12 +242,16 @@ def begin(feature, product, date, path=None):
             raise RuntimeError("Use a clean date for a full rebuild")
         plan = dict(expected=full_keys(client, bucket), copied=[], required=[],
                     source_date=None, comparison=None, mask=mask_path(),
+                    vectors=vector_digest(client, bucket, feature),
                     mask_digest=mask_digest(client, bucket, mask_path()))
+    if plan["vectors"] != vector_digest(client, bucket, feature):
+        raise RuntimeError("Source vectors changed after planning")
     if plan["mask_digest"] != mask_digest(client, bucket, mask_path()):
         raise RuntimeError("Union mask changed after comparison")
     if product == "distance":
         presence = verify(*context(feature, "presence", date))
-        if (presence["comparison"] != plan["comparison"] or presence["mask"] != plan["mask"]
+        if (presence["vectors"] != plan["vectors"] or presence["comparison"] != plan["comparison"]
+                or presence["mask"] != plan["mask"]
                 or presence["mask_digest"] != plan["mask_digest"]
                 or presence["source_date"] != plan["source_date"]):
             raise RuntimeError("Presence inputs do not match distance run")
@@ -262,10 +280,13 @@ def finish(plan, results, feature, product, date):
               cells(files, feature, product))
     if not files:
         raise RuntimeError(f"No global {feature} {product} files")
+    if vector_digest(client, bucket, feature) != plan["vectors"]:
+        raise RuntimeError("Source vectors changed during run")
     if mask_digest(client, bucket, mask_path()) != plan["mask_digest"]:
         raise RuntimeError("Union mask changed during run")
     write(client, bucket, prefix, "_complete.json", objects=files,
-          mask_digest=plan["mask_digest"], outcomes=outcomes, copied=plan["copied"], mask=plan["mask"],
+          mask_digest=plan["mask_digest"], outcomes=outcomes, copied=plan["copied"],
+          mask=plan["mask"], vectors=plan["vectors"],
           comparison=plan["comparison"], source_date=plan["source_date"])
 
 
@@ -286,7 +307,8 @@ def finish_merge(feature, product, date, expected):
     files = objects(client, bucket, prefix)
     exact(expected, files, "Merged outputs")
     write(client, bucket, prefix, "_complete.json", objects=files,
-          mask=record["mask"], mask_digest=record["mask_digest"], comparison=record["comparison"],
+          mask=record["mask"], mask_digest=record["mask_digest"],
+          comparison=record["comparison"], vectors=record["vectors"],
           source_date=record["source_date"])
 
 
