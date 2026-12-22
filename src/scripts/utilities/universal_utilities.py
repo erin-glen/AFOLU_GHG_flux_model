@@ -502,7 +502,7 @@ def list_raster_names_in_s3_folder(s3_in_folder: str) -> list:
 
     s3_in_folder = s3_in_folder.replace("s3://", "")
     bucket_name, *prefix_parts = s3_in_folder.split("/")
-    prefix = "/".join(prefix_parts)
+    prefix = "/".join(prefix_parts).rstrip("/") + "/"
     s3c = boto3.client("s3")
     paginator = s3c.get_paginator("list_objects_v2")
     filenames = []

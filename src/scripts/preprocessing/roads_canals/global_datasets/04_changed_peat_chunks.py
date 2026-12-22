@@ -361,6 +361,12 @@ def build_manifest(
     batch_size: int = 40,
 ) -> dict[str, object]:
     s3 = boto3.client("s3")
+    def fingerprints():
+        return {kind + "_mask_digest": coverage.mask_digest(
+                    s3, cn.s3_bucket_name, _normalize_s3_prefix(prefix))
+                for kind, prefix in (("old", old_union_prefix), ("new", new_union_prefix))}
+
+    initial_masks = fingerprints()
     old_tiles = _list_union_tiles(s3, old_union_prefix)
     new_tiles = _list_union_tiles(s3, new_union_prefix)
     valid_tile_ids = set(old_tiles) | set(new_tiles)
@@ -380,6 +386,7 @@ def build_manifest(
         "new_union_prefix": _normalize_s3_prefix(new_union_prefix),
         "chunk_size_degrees": chunk_size,
         "tile_count": len(all_tile_ids),
+        "retired_tiles": sorted(set(old_tiles) - set(new_tiles)),
         "changed_chunk_count": 0,
         "old_peat_px": 0,
         "new_peat_px": 0,
@@ -428,6 +435,9 @@ def build_manifest(
                 cls = str(row["change_class"])
                 summary["change_class_counts"][cls] = summary["change_class_counts"].get(cls, 0) + 1
 
+    if initial_masks != fingerprints():
+        raise RuntimeError("Union mask inventory changed during comparison")
+    summary.update(initial_masks)
     coverage.exact(all_tile_ids, completed_tiles, "Mask comparisons")
     summary["complete_comparison"] = bool(
         old_tiles and new_tiles and min_changed_pixels == 1

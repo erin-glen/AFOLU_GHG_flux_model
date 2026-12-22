@@ -50,8 +50,9 @@ export OGH_MIXED_RUN=ogh_mixed_f1_f15_f2_20260513
 - The refreshed 30 m peat union mask is using date tag `20260513`, built from
   `gfw`, `gpd`, and `ogh=20260513`; `peatmap` and `peatml` were intentionally
   left out.
-- Roads/canals have been refreshed against the `20260513` peat union mask,
-  without reprojecting source road/canal vectors.
+- The historical road and canal configuration below is for reference.
+  Before a new run, build and select a date with validated coverage records
+  for all three global distance layers.
 - `dirs["osm_roads"]`, `dirs["osm_canals"]`, and `dirs["grip"]` now point to
   the `distance/40000_pixels/20260513` folders.
 - The full baseline model has been run for all five inventory periods under
@@ -372,7 +373,8 @@ python -m src.scripts.preprocessing.roads_canals.global_datasets.03_aggregate_ro
    `src/scripts/utilities/constants_and_names.py` to point to the new aggregated
    `distance/40000_pixels/{ROADS_DISTANCE_DATE}` folders before model runs.
 
-Use a fresh destination date for each build. Keep the input vectors fixed
+Before running the road stages, set `peat_mask_dirs["union_mask"]` to the
+intended union in `constants_and_names.py`. Use a fresh destination date for each build. Keep the input vectors fixed
 throughout. The one-degree jobs write per-layer coverage receipts only after
 validating every expected worker result and raster. Aggregation checks these
 receipts. Model runs require matching receipts for all three merged distance
@@ -385,8 +387,10 @@ The core model should still use aggregated 10x10 degree distance rasters. To
 avoid rerunning every roads/canals chunk, assemble a complete 4000-pixel
 roads/canals folder from old unchanged chunks plus newly rerun changed chunks.
 
-Use an independently checked complete baseline for each layer. Override
-the source dates on both copy commands if needed. If any source vectors,
+Use a baseline with valid presence and distance receipts for each layer.
+Specify those source dates on both copy commands with repeated
+`--source_date feature=YYYYMMDD` options. Use a full build to initialize
+coverage records or if a whole union tile was retired. If any source vectors,
 rasterization settings or grids changed, use the full build. Preserve both
 unfiltered CSV files and the JSON summary together. Start a fresh date if
 a job fails after uploading partial results.

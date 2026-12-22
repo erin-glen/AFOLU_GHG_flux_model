@@ -16,12 +16,12 @@ Fixes:
 
 Products:
 - presence: 0/1 raster within peat mask (==1) written to presence/<chunk_px>_pixels/<date>/
-- distance: optional Euclidean distance written to distance/<chunk_px>_pixels/<date>/ for diagnostics
+- distance: optional Euclidean distance written to distance_preview/<chunk_px>_pixels/<date>/ for diagnostics
 - density: placeholder at 30 m; warn to use the 1 km workflow
 
 Example path layout on S3/local scratch (osm_roads, 30 m, 4000 px chunk):
     climate/AFOLU_flux_model/organic_soils/inputs/processed/osm_roads_density/presence/4000_pixels/20251113/
-    climate/AFOLU_flux_model/organic_soils/inputs/processed/osm_roads_density/distance/4000_pixels/20251113/
+    climate/AFOLU_flux_model/organic_soils/inputs/processed/osm_roads_density/distance_preview/4000_pixels/20251113/
 
 """
 
@@ -73,7 +73,7 @@ DISTANCE_PRODUCT = "distance_preview"
 # Helpers
 # ---------------------------------------------------------------------
 
-def _build_chunk_bounds(tile_bounds, chunk_size=2.0):
+def _build_chunk_bounds(tile_bounds, chunk_size=1.0):
     (min_x, min_y, max_x, max_y) = tile_bounds
     x, y = (min_x, min_y)
     chunks = []
@@ -340,7 +340,7 @@ def _submit_in_batches(tasks, batch_size):
 # Orchestrators
 # ---------------------------------------------------------------------
 
-def _process_tile(tile_id, feature_type, chunk_size=2.0, chunk_bounds=None,
+def _process_tile(tile_id, feature_type, chunk_size=1.0, chunk_bounds=None,
                   products=("presence",), maxdist=1000, date_str=None):
     # tile bounds from the encoded tile_id (no flips)
     tile_bb = uutil.get_10x10_tile_bounds(tile_id)
@@ -351,7 +351,7 @@ def _process_tile(tile_id, feature_type, chunk_size=2.0, chunk_bounds=None,
     return tasks
 
 
-def _process_all_tiles(feature_type, chunk_size=2.0, products=("presence",), maxdist=1000, date_str=None):
+def _process_all_tiles(feature_type, chunk_size=1.0, products=("presence",), maxdist=1000, date_str=None):
     prefix = cn.datasets["peat"]["union_mask"]["30m"]
     s3 = uutil.get_s3_client() if hasattr(uutil, "get_s3_client") else None
     if s3 is None:
@@ -394,7 +394,7 @@ def main(
     tile_id=None,
     feature_type="osm_roads",
     chunk_bounds=None,
-    chunk_size=2.0,
+    chunk_size=1.0,
     client="local",
     cluster_name="roads_canals",
     resolution="30m",           # fixed for this script
@@ -478,12 +478,12 @@ if __name__ == "__main__":
                         choices=["osm_roads", "osm_canals", "grip_roads"])
     parser.add_argument("--chunk_bounds", default=None, help="Optional single chunk: 'minx,miny,maxx,maxy' (WGS84)")
     parser.add_argument("--chunk_manifest", default=None, help="CSV of chunks to process; expects tile_id,minx,miny,maxx,maxy")
-    parser.add_argument("--chunk_size", type=float, default=2.0, help="Chunk size in degrees")
+    parser.add_argument("--chunk_size", type=float, default=1.0, help="Chunk size in degrees")
     parser.add_argument("--client", default="local", choices=["local","coiled"])
     parser.add_argument("--cluster_name", default="roads_canals", help="Existing Coiled cluster name to attach to")
     parser.add_argument("--resolution", default="30m", help="Fixed at 30m for this script")
     parser.add_argument("--product", default="presence",
-                        help="Comma list: presence,distance[,density] (distance uploads under distance/)")
+                        help="Comma list: presence,distance[,density] (distance uploads under distance_preview/)")
     parser.add_argument("--maxdist", default=1000, help="Cap distance (meters) for distance (pixel-units if geographic)")
     parser.add_argument("--batch_size", default=20, help="Dask submission batch size")
     parser.add_argument("--date", default=None, help="Output date folder. Default: cn.today_date")

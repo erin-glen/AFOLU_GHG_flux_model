@@ -1,5 +1,10 @@
 """Offline regression cases for global infrastructure coverage."""
 import io
+import json
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -63,7 +68,7 @@ class CoverageTest(unittest.TestCase):
         args = store, "bucket", "date"
         snapshot = c.objects(*args)
         self.assertEqual(set(snapshot), {"a.tif"})
-        with self.assertRaises(KeyError):
+        with self.assertRaises(RuntimeError):
             c.verify(*args)
         c.write(*args, "_complete.json", objects=snapshot)
         c.verify(*args)
@@ -90,6 +95,65 @@ class CoverageTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     c.finish(plan, [], feature, "presence", "target")
         self.assertFalse(store.keys)
+
+    def test_baseline_and_changed_neighbors(self):
+        store = FakeStore()
+        store.keys["mask/current.tif"] = b"mask"
+        store.keys["old/a.tif"] = b"positive"
+        args = store, "bucket"
+        fp = c.mask_digest(*args, "mask/")
+        report = dict(complete_comparison=True, new_union_prefix="mask/",
+                      old_union_prefix="oldmask/", chunk_size_degrees=1,
+                      distance_neighbor_chunks=1, retired_tiles=[],
+                      old_mask_digest="previous", new_mask_digest=fp)
+        with tempfile.TemporaryDirectory() as folder:
+            csv = Path(folder, "input.csv")
+            csv.write_text("removed_peat_px\n0\n")
+            report["presence_sha256"] = c.digest(csv)
+            summary = Path(folder, "plan.json")
+            summary.write_text(json.dumps(report))
+            def plan():
+                return c.delta_plan(csv, summary, "presence", "osm_roads", "old", "next")
+            with patch.object(c, "mask_path", return_value="mask/"), \
+                    patch.object(c, "manifest", return_value=["a"]), \
+                    patch.object(c, "cells", return_value={"a": "a.tif"}), \
+                    patch.object(c, "context", side_effect=lambda f, p, d: (*args, d)):
+                with self.assertRaises(RuntimeError):
+                    plan()
+                c.write(*args, "old", "_complete.json", objects=c.objects(*args, "old"),
+                        mask="oldmask/", mask_digest="previous")
+                self.assertEqual(plan()["required"], ["a"])
+                csv.write_text("removed_peat_px\n1\n")
+                with self.assertRaises(ValueError):
+                    plan()
+                report["distance_sha256"] = "unfiltered-halo-manifest"
+                summary.write_text(json.dumps(report))
+                with self.assertRaises(ValueError):
+                    c.delta_plan(csv, summary, "distance", "osm_roads", "old", "next")
+
+    def test_model_accepts_verified_sparse_then_rejects_changed_mask(self):
+        store = FakeStore()
+        store.keys["mask/current.tif"] = b"original"
+        fp = c.mask_digest(store, "bucket", "mask/")
+        templates, footprints = {}, {}
+        for feature in c.FEATURES:
+            prefix = feature + "/distance/40000_pixels/test"
+            file = "{tile_id}__" + feature + "_distance.tif"
+            uri = f"s3://bucket/{prefix}/{file}"
+            templates["grip" if feature == "grip_roads" else feature] = uri
+            footprints[uri] = {"A"}
+            store.keys[prefix + "/" + file.format(tile_id="A")] = b"data"
+            c.write(store, "bucket", prefix, "_complete.json",
+                    objects=c.objects(store, "bucket", prefix), mask="mask/",
+                    mask_digest=fp, comparison=None)
+        fake = SimpleNamespace(client=lambda service: store)
+        with patch.dict(sys.modules, {"boto3": fake}), \
+                patch.object(c, "mask_path", return_value="mask/"):
+            args = {1: templates}, footprints, {"A", "B"}
+            c.validate_model_inputs(*args)
+            store.keys["mask/current.tif"] = b"updated"
+            with self.assertRaises(RuntimeError):
+                c.validate_model_inputs(*args)
 
     def test_denied_listing_not_empty(self):
         store = FakeStore()

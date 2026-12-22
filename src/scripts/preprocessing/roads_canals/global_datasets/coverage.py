@@ -101,7 +101,10 @@ def cells(files, feature, product):
 
 
 def read(client, bucket, prefix, name):
-    response = client.get_object(Bucket=bucket, Key=posixpath.join(prefix, name))
+    try:
+        response = client.get_object(Bucket=bucket, Key=posixpath.join(prefix, name))
+    except Exception as exc:
+        raise RuntimeError(f"Required coverage record unavailable at {prefix}/{name}") from exc
     data = json.loads(response["Body"].read())
     if data.get("version") != 1 or data.get("prefix") != prefix:
         raise RuntimeError(f"Wrong coverage record at {prefix}/{name}")
@@ -121,6 +124,13 @@ def verify(client, bucket, prefix):
     if not current or data["objects"] != current:
         raise RuntimeError(f"Empty or changed inventory since validation: {prefix}")
     return data
+
+
+def mask_digest(client, bucket, prefix):
+    inventory = objects(client, bucket, prefix)
+    if not inventory:
+        raise RuntimeError(f"Empty mask input at {prefix}")
+    return hashlib.sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
 
 
 def mask_path():
@@ -149,7 +159,12 @@ def delta_plan(path, summary_path, product, feature, source_date, target_date):
         raise ValueError(f"Use the original {product} manifest. Do not filter by output files.")
     client, bucket, prefix = context(feature, product, target_date)
     _, _, source = context(feature, product, source_date)
-    inventory = objects(client, bucket, source)
+    baseline = verify(client, bucket, source)
+    if (baseline["mask"] != report["old_union_prefix"] or report["retired_tiles"]
+            or baseline["mask_digest"] != report["old_mask_digest"]
+            or report["new_mask_digest"] != mask_digest(client, bucket, mask_path())):
+        raise RuntimeError("Wrong baseline mask or retired union tiles. Use a full rebuild.")
+    inventory = baseline["objects"]
     if not inventory or objects(client, bucket, prefix):
         raise RuntimeError(f"Need a populated source and a clean destination: {source}, {prefix}")
     previous = cells(inventory, feature, product)
@@ -168,7 +183,7 @@ def delta_plan(path, summary_path, product, feature, source_date, target_date):
         required = sorted(cells(presence["objects"], feature, "presence"))
     return dict(expected=keys, source_date=source_date, copied=copied,
                 comparison=report["presence_sha256"], manifest=digest(path),
-                required=required, mask=mask_path(),
+                required=required, mask=mask_path(), mask_digest=report["new_mask_digest"],
                 copy_names={previous[k]: inventory[previous[k]][0] for k in copied})
 
 
@@ -205,16 +220,21 @@ def begin(feature, product, date, path=None):
         plan = record["plan"]
         if plan["manifest"] != digest(path) or plan["mask"] != mask_path():
             raise RuntimeError(f"Manifest or union mask differs from plan at {prefix}")
+        plan["copy_snapshot"] = record["copies"]
         if record["copies"] != objects(client, bucket, prefix):
             raise RuntimeError(f"Unexpected pre-existing rasters at {prefix}")
     else:
         if objects(client, bucket, prefix):
             raise RuntimeError("Use a clean date for a full rebuild")
         plan = dict(expected=full_keys(client, bucket), copied=[], required=[],
-                    source_date=None, comparison=None, mask=mask_path())
+                    source_date=None, comparison=None, mask=mask_path(),
+                    mask_digest=mask_digest(client, bucket, mask_path()))
+    if plan["mask_digest"] != mask_digest(client, bucket, mask_path()):
+        raise RuntimeError("Union mask changed after comparison")
     if product == "distance":
         presence = verify(*context(feature, "presence", date))
         if (presence["comparison"] != plan["comparison"] or presence["mask"] != plan["mask"]
+                or presence["mask_digest"] != plan["mask_digest"]
                 or presence["source_date"] != plan["source_date"]):
             raise RuntimeError("Presence inputs do not match distance run")
         plan["required"] = sorted(cells(presence["objects"], feature, "presence"))
@@ -236,18 +256,23 @@ def finish(plan, results, feature, product, date):
     if product == "distance":
         verify(*context(feature, "presence", date))
     files = objects(client, bucket, prefix)
+    if any(files.get(k) != v for k, v in plan.get("copy_snapshot", {}).items()):
+        raise RuntimeError(f"Copied rasters changed during processing: {prefix}")
     reconcile(plan["expected"], outcomes, plan["copied"], plan["required"],
               cells(files, feature, product))
     if not files:
         raise RuntimeError(f"No global {feature} {product} files")
+    if mask_digest(client, bucket, mask_path()) != plan["mask_digest"]:
+        raise RuntimeError("Union mask changed during run")
     write(client, bucket, prefix, "_complete.json", objects=files,
-          outcomes=outcomes, copied=plan["copied"], mask=plan["mask"],
+          mask_digest=plan["mask_digest"], outcomes=outcomes, copied=plan["copied"], mask=plan["mask"],
           comparison=plan["comparison"], source_date=plan["source_date"])
 
 
 def merge_plan(feature, product, date, no_upload):
     record = verify(*context(feature, product, date))
-    if record["mask"] != mask_path():
+    if (record["mask"] != mask_path() or record["mask_digest"] !=
+            mask_digest(*context(feature, product, date)[:2], mask_path())):
         raise RuntimeError("Wrong union mask for aggregation")
     if not no_upload and objects(*context(feature, product, date, 40000)):
         raise RuntimeError("Cannot certify merges over existing files")
@@ -261,7 +286,7 @@ def finish_merge(feature, product, date, expected):
     files = objects(client, bucket, prefix)
     exact(expected, files, "Merged outputs")
     write(client, bucket, prefix, "_complete.json", objects=files,
-          mask=record["mask"], comparison=record["comparison"],
+          mask=record["mask"], mask_digest=record["mask_digest"], comparison=record["comparison"],
           source_date=record["source_date"])
 
 
@@ -282,9 +307,13 @@ def validate_model_inputs(period_templates, footprints, tile_ids):
             if filename != "{tile_id}__" + feature + "_distance.tif":
                 raise ValueError(f"Wrong infrastructure template: {uri}")
             record = verify(client, bucket, prefix)
-            runs.add((posixpath.basename(prefix), record["mask"], record["comparison"]))
+            runs.add((bucket, posixpath.basename(prefix), record["mask"],
+                      record["mask_digest"], record["comparison"]))
             tiles = {k.split("__")[0] for k in record["objects"]}
             exact(tiles & set(tile_ids), footprints[uri], name)
             checked.add(uri)
-    if len(runs) != 1 or next(iter(runs))[1] != mask_path():
+    if len(runs) != 1:
         raise RuntimeError("Global road and canal layers need the same validated mask and run")
+    bucket, _, mask, fingerprint, _ = runs.pop()
+    if mask != mask_path() or mask_digest(client, bucket, mask) != fingerprint:
+        raise RuntimeError("Model union mask differs from the certified infrastructure mask")
